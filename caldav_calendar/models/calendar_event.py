@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import logging
-import re
 import uuid
 from datetime import datetime, timedelta
 
@@ -12,7 +11,6 @@ from odoo.tools import html2plaintext, plaintext2html
 
 _logger = logging.getLogger(__name__)
 
-RRULE_RE = re.compile(r'^RRULE:(.+)$', re.MULTILINE)
 
 # Fields whose change on an event means it needs to be (re-)pushed to CalDAV.
 CALDAV_SYNC_FIELDS = {
@@ -335,8 +333,13 @@ class CalendarEvent(models.Model):
             override_vevents = vevents[1:]
 
         master_vals, master_emails = self._caldav_vevent_to_vals(master_vevent)
-        rrule_match = RRULE_RE.search(ics_text)
-        rrule = rrule_match.group(1).strip() if rrule_match else False
+        # From the event itself, never the file as a whole: a file with a time
+        # zone starts with that zone's own rules ("first Sunday of November,
+        # every year", when the clocks change). Reading those turned every
+        # event made on a phone into a yearly series, made again on each sync
+        # (5.9 million of them by 2026-12-26).
+        rrule_prop = getattr(master_vevent, 'rrule', None)
+        rrule = (rrule_prop.value or '').strip() if rrule_prop else False
 
         exdates = []
         for exdate_prop in getattr(master_vevent, 'exdate_list', []):
@@ -433,19 +436,29 @@ class CalendarEvent(models.Model):
         """Set the attendees from the emails in the remote copy.
 
         An email is matched to the calendar owner's own contact first, then
-        to a user's contact, and only then to any contact: one address is
+        to whoever is on the event already, then to a user's contact, and only
+        then to any contact: one address is
         often on several contacts (a person and their companies), and
         picking the wrong one took the owner off their own event, so it
         vanished from their Odoo calendar while staying on their phone. The
         owner always stays on events synced from their own calendar.
+
+        Guests without an email address stay too: they can't be sent to the
+        calendar server (_caldav_add_vevent), so their absence from its copy
+        says nothing (found live 2026-12-26).
         """
         self.ensure_one()
         Partner = self.env['res.partner']
         owner = self.caldav_account_id.user_id or self.user_id
         owner_emails = {e.lower() for e in (owner.partner_id.email, owner.login, owner.email) if e}
-        partners = owner.partner_id
+        invited = self.partner_ids
+        partners = owner.partner_id | invited.filtered(lambda p: not (p.email or '').strip())
         for email in emails:
             if email.lower() in owner_emails:
+                continue
+            already = invited.filtered(lambda p, email=email: (p.email or '').strip().lower() == email.lower())
+            if already:
+                partners |= already
                 continue
             user = self.env['res.users'].sudo().search(
                 ['|', ('email', '=ilike', email), ('login', '=ilike', email)], limit=1)
